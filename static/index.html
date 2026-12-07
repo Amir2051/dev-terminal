@@ -7,13 +7,13 @@
   <meta name="description" content="Local-only developer dashboard for cloned Git repositories.">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=13">
   <title>Dev Terminal · RZ Agent</title>
 </head>
 <body>
 <header class="topbar">
   <a class="brand" href="/"><span class="brand-mark">›_</span><span>Dev Terminal</span></a>
-  <div class="topbar-meta"><span class="local-dot"></span> LOCAL SESSION <span id="health-label" class="muted">checking…</span></div>
+  <div class="topbar-meta"><span class="local-dot"></span><span class="topbar-mode">RZ WORKSPACE</span><span class="topbar-divider">/</span><span id="health-label" class="muted">checking…</span><span class="topbar-branch">LOCAL · REPO-ISOLATED TOOLS</span></div>
 </header>
 <main class="layout">
   <aside class="sidebar panel">
@@ -29,24 +29,65 @@
       <div class="overview-stats"><div class="stat"><span>CLONED</span><strong id="stat-cloned">—</strong></div><div class="stat"><span>DIRTY</span><strong id="stat-dirty">—</strong></div><div class="stat"><span>GITHUB</span><strong id="stat-github">—</strong></div></div>
     </section>
     <section class="panel tools-panel">
-      <div class="section-heading"><div><span class="eyebrow">QUICK ACTIONS</span><h2>Tool launcher</h2></div><span class="hint">Commands run in ttyd</span></div>
+      <div class="section-heading"><div><span class="eyebrow">QUICK ACTIONS</span><h2>Tool launcher</h2></div><span class="hint">Integrated shell · Bash actions in agent</span></div>
       <div id="selected-project" class="selected-project">No repository selected</div>
+      <div class="tool-controls"><label class="tool-search"><span>⌕</span><input id="tool-filter" type="search" placeholder="Search actions…" autocomplete="off" aria-label="Search available tools"></label><span id="tool-count" class="tool-count">0 actions</span></div>
       <div id="tool-grid" class="tool-grid"><div class="empty-state">Loading tools…</div></div>
-      <p class="inline-note">Read-only tools queue immediately. Git fetch and pull require confirmation. Commands run when the terminal next reaches a prompt.</p>
+      <p class="inline-note">Quick actions run through the integrated terminal queue. The agent can also run bounded Bash diagnostics in the selected repository; risky commands are blocked and source edits stay in the review workflow.</p>
     </section>
     <section class="panel ai-panel">
-      <div class="section-heading"><div><span class="eyebrow">LOCAL AGENT · NO API BILL</span><h2>RZ Agent</h2></div><span id="ai-status" class="hint">Checking Ollama…</span></div>
-      <p class="inline-note">RZ Agent runs locally through Ollama and can inspect code, filenames, safe files, Git diffs/history, and explicitly allowlisted read-only MCP tools. File edits require your approval. Warning: repository tests can execute arbitrary code under your OS account; do not run them on untrusted repositories until sandbox isolation is configured.</p>
+      <div class="section-heading"><div><span class="eyebrow">LOCAL-FIRST · FREE MODEL OPTION</span><h2>RZ Agent</h2></div><span id="ai-status" class="hint">Checking AI provider…</span></div>
+      <p class="inline-note">RZ Agent can use local Ollama or an optional OpenRouter free model. OpenRouter sends your prompts and bounded repository context to a remote provider; do not include secrets. When asked, the agent can run bounded Bash diagnostics in the selected repository. Risky commands are blocked; source edits require your approval. Warning: repository tests can execute code, so do not run them on untrusted repositories until sandbox isolation is configured.</p>
       <form id="ai-form" class="ai-form">
-        <div class="section-heading"><h3>Agent tools</h3><span class="hint">Read-only · bounded</span></div>
+        <div class="section-heading"><h3>Agent tools</h3><span class="hint">Local tools · bounded execution</span></div>
       <div class="ai-tool-row"><button id="ai-tool-map" class="ai-secondary" type="button" disabled>Project map</button><button id="ai-tool-status" class="ai-secondary" type="button" disabled>Git status</button><button id="ai-tool-commits" class="ai-secondary" type="button" disabled>Recent commits</button></div>
       <div class="ai-tool-row"><input id="ai-search-query" type="search" maxlength="120" placeholder="Search source code…" aria-label="Search source code" disabled><button id="ai-tool-search" class="ai-secondary" type="button" disabled>Search code</button></div>
       <div id="ai-tool-output-wrap" class="ai-tool-output-wrap" hidden><div class="section-heading"><h3 id="ai-tool-output-title">Tool output</h3><button id="ai-use-tool-output" class="ai-secondary" type="button">Give results to RZ Agent</button></div><pre id="ai-tool-output" class="ai-tool-output"></pre></div>
       <label for="ai-prompt" class="ai-label">Ask RZ Agent</label>
-        <textarea id="ai-prompt" rows="3" maxlength="4000" placeholder="Review a bug, explain code, plan a feature, or analyze the tool results…" required></textarea>
+        <textarea id="ai-prompt" rows="3" maxlength="4000" placeholder="Ask RZ Agent to inspect code, run pytest, execute npm test, build the project, or debug a failing command…" required></textarea>
         <div class="ai-actions"><span id="ai-model" class="hint">Model: checking…</span><button id="ai-send" class="ai-send" type="submit">Ask RZ Agent ↗</button></div>
       </form>
       <div id="ai-answer" class="ai-answer" aria-live="polite">Select a repository to give the assistant basic project context.</div>
+      <div class="ai-workbench hermes-workbench">
+        <div class="section-heading"><div><span class="eyebrow">ISOLATED SIX-PHASE ENGINE</span><h3>Hermes Investigation Engine</h3></div><span id="hermes-status" class="hint">Checking engine…</span></div>
+        <p class="inline-note">Runs the SafeNestT Hermes engine on a separate local test database with its own RZ tenant and local Ollama model. This panel does not send investigations to SafeNestT production. The isolated engine loads your existing local OSINT provider configuration when present; targets may be sent to those configured providers. Its database and RZ tenant remain separate from SafeNestT production.</p>
+        <form id="hermes-form" class="hermes-form">
+          <label for="hermes-target-type" class="ai-label">Target type</label>
+          <select id="hermes-target-type" required>
+            <option value="domain">Domain</option><option value="ip">IP address</option><option value="email">Email</option><option value="url">URL</option><option value="wallet">Crypto wallet</option><option value="transaction">Transaction</option><option value="person">Person</option><option value="organization">Organization</option>
+          </select>
+          <label for="hermes-target-value" class="ai-label">Target to investigate</label>
+          <input id="hermes-target-value" type="text" maxlength="500" placeholder="example.com" autocomplete="off" required>
+          <label for="hermes-investigation-type" class="ai-label">Investigation profile</label>
+          <select id="hermes-investigation-type" required><option value="osint">OSINT</option><option value="domain">Domain intelligence</option><option value="crypto">Crypto / wallet</option><option value="fraud">Fraud analysis</option><option value="threat-intel">Threat intelligence</option></select>
+          <div class="ai-actions"><span id="hermes-model" class="hint">Engine model: checking…</span><button id="hermes-run" class="ai-send" type="submit" disabled>Start investigation ↗</button></div>
+        </form>
+        <div id="hermes-result" class="ai-answer" aria-live="polite">Waiting for an investigation request.</div>
+      </div>
+      <div class="ai-workbench creation-workbench">
+        <div class="section-heading"><div><span class="eyebrow">FULL CODING WORKFLOW</span><h3>Implement a feature across files</h3></div><span class="hint">Inspect → propose → review → apply → test</span></div>
+        <label for="ai-work-paths" class="ai-label">Existing files the agent may change (comma-separated)</label>
+        <input id="ai-work-paths" type="text" maxlength="1600" placeholder="app/main.py, tests/test_main.py" aria-label="Existing files for multi-file coding" disabled>
+        <label for="ai-work-instructions" class="ai-label">Feature or bug to implement</label>
+        <textarea id="ai-work-instructions" rows="3" maxlength="4000" placeholder="Implement the feature, update the tests, preserve existing behavior, and explain verification steps…" disabled></textarea>
+        <div class="ai-actions"><span class="hint">Up to 8 existing files · source and test files only</span><button id="ai-run-tests" type="button" class="ai-secondary" disabled>Run pytest</button><button id="ai-propose-work" type="button" class="ai-send" disabled>Plan and propose changes</button></div>
+        <p class="inline-note">The agent may only modify the files you list. It generates a coordinated diff and checks basic syntax. Nothing is written until you approve the complete change. New files can be proposed separately.</p>
+      </div>
+      <div class="ai-workbench creation-workbench">
+        <div class="section-heading"><div><span class="eyebrow">CODE GENERATION</span><h3>Create a new project file</h3></div><span class="hint">Preview first · approve to write</span></div>
+        <div class="new-file-controls"><input id="ai-new-file-path" type="text" maxlength="400" placeholder="src/example.py" aria-label="New file path" disabled><input id="ai-new-file-task" type="text" maxlength="2000" placeholder="What should this file do?" aria-label="New file instructions" disabled><button id="ai-propose-create-file" class="ai-send" type="button" disabled>Propose file</button></div>
+        <p class="inline-note">Only new files inside an existing repository directory. Hidden, secret-like, dependency, and Git metadata paths are blocked. Nothing is written until you approve the diff.</p>
+      </div>
+      <div class="ai-workbench creation-workbench">
+        <div class="section-heading"><div><span class="eyebrow">GITHUB WORKFLOW</span><h3>Clone a selected repository</h3></div><span id="github-selected-label" class="hint">Choose one in the GitHub sidebar tab</span></div>
+        <div class="new-file-controls"><input id="github-clone-target" type="text" maxlength="100" placeholder="Local folder name" aria-label="Local clone folder name"><button id="github-clone-repo" class="ai-secondary" type="button" disabled>Clone selected repo</button></div>
+        <p class="inline-note">Clone uses the configured projects directory. Private repositories require a token with access. The target folder must not already exist.</p>
+      </div>
+      <div class="ai-workbench creation-workbench">
+        <div class="section-heading"><div><span class="eyebrow">GITHUB</span><h3>Create a repository</h3></div><span class="hint">Explicit confirmation required</span></div>
+        <div class="new-file-controls"><input id="github-new-name" type="text" maxlength="100" pattern="[A-Za-z0-9_.-]+" placeholder="repository-name" aria-label="Repository name"><input id="github-new-description" type="text" maxlength="350" placeholder="Short description (optional)" aria-label="Repository description"><label class="private-check"><input id="github-new-private" type="checkbox" checked> Private</label><button id="github-create-repo" class="ai-send" type="button">Create GitHub repo</button></div>
+        <p class="inline-note">Requires a configured GITHUB_TOKEN with repository creation permission. This creates a repository only; cloning, writing code into it, and pushing are separate approved actions.</p>
+      </div>
       <div class="ai-workbench">
         <div class="section-heading"><div><span class="eyebrow">SOURCE ACCESS</span><h3>Read a project file</h3></div><span id="ai-file-status" class="hint">Select a repository first</span></div>
         <div class="ai-file-controls"><select id="ai-file-select" aria-label="Repository file" disabled><option value="">Loading file list…</option></select><button id="ai-refresh-files" type="button" class="ai-secondary" disabled>Refresh files</button><button id="ai-load-file" type="button" class="ai-secondary" disabled>Read file</button></div>
@@ -62,14 +103,19 @@
         </div>
       </div>
     </section>
+    <section class="panel activity-panel">
+      <div class="section-heading"><div><span class="eyebrow">LIVE AGENT TRACE</span><h2>What RZ Agent is doing</h2></div><span id="activity-status" class="hint">Waiting for activity</span></div>
+      <p class="inline-note">Queued terminal tools appear here as they start and finish. Full command output remains visible in the terminal; source edits stay in the reviewable diff panel above.</p>
+      <div id="activity-list" class="activity-list" aria-live="polite"><div class="empty-state">No agent or terminal activity yet.</div></div>
+    </section>
     <section class="panel terminal-panel">
-      <div class="terminal-heading"><div><span class="terminal-light"></span><span class="terminal-light yellow"></span><span class="terminal-light green"></span><strong>TERMINAL</strong><span class="terminal-subtitle">ttyd · localhost</span></div><a href="http://127.0.0.1:7681" target="_blank" rel="noopener noreferrer" class="text-link">Open separately ↗</a></div>
+      <div class="terminal-heading"><div><span class="terminal-light"></span><span class="terminal-light yellow"></span><span class="terminal-light green"></span><strong>TERMINAL</strong><span class="terminal-subtitle">BASH · ttyd · localhost</span></div><a href="http://127.0.0.1:7681" target="_blank" rel="noopener noreferrer" class="text-link">Open separately ↗</a></div>
       <div class="terminal-frame"><iframe id="terminal-frame" title="ttyd terminal" src="http://127.0.0.1:7681" loading="lazy"></iframe></div>
     </section>
     <footer>LOCAL-FIRST · READ-ONLY BY DEFAULT · <a href="https://github.com/Amir2051/dev-terminal/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">SECURITY</a></footer>
   </section>
 </main>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js?v=2" defer></script>
+<script src="/static/app.js?v=15" defer></script>
 </body>
 </html>

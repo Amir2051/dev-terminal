@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>SafeNestT Commander</title>
+<style>
+:root{color-scheme:dark;--bg:#080e17;--side:#0c1522;--panel:#101c2b;--panel2:#0b1420;--line:#26384d;--text:#edf4fc;--muted:#91a4ba;--accent:#72e2cc;--blue:#8abaff;--warn:#f1c27a;--bad:#ff9d91;--good:#80e0b2}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% -10%,#18344b 0,transparent 42%),var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input{font:inherit}button{cursor:pointer;color:inherit}.shell{min-height:100vh;display:grid;grid-template-columns:248px minmax(0,1fr)}
+aside{position:sticky;top:0;height:100vh;padding:22px 14px;background:rgba(12,21,34,.96);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.brand{display:flex;gap:11px;align-items:center;padding:0 8px 22px}.brand-mark{width:36px;height:36px;border:1px solid #3d6a79;border-radius:10px;display:grid;place-items:center;background:#12303b;color:var(--accent);font-weight:900;font-size:18px}.brand strong{display:block;font-size:15px;letter-spacing:-.3px}.brand small,.eyebrow{color:var(--muted);font-size:9px;font-weight:800;letter-spacing:1.35px}
+.nav-label{padding:12px 10px 6px;color:#6f8298;font-size:9px;font-weight:800;letter-spacing:1.2px}.nav{display:grid;gap:4px}.nav button{display:flex;align-items:center;gap:11px;width:100%;padding:10px 12px;border:1px solid transparent;border-radius:8px;background:transparent;text-align:left;color:#a9b8ca;font-size:12px}.nav button:hover{background:#142337;color:var(--text)}.nav button.active{background:linear-gradient(100deg,#173541,#142537);border-color:#315567;color:var(--accent)}.nav-icon{width:20px;text-align:center;font-size:15px}.side-foot{margin-top:auto;padding:14px 9px 2px;border-top:1px solid var(--line);color:var(--muted);font-size:10px}.side-foot a{color:var(--accent);text-decoration:none}
+main{min-width:0;padding:22px clamp(16px,3vw,36px) 34px;max-width:1700px;width:100%;margin:auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:2px 0 18px;border-bottom:1px solid var(--line)}header h1{margin:3px 0 0;font-size:22px;letter-spacing:-.6px}.header-actions{display:flex;align-items:center;gap:10px}.status-pill{display:inline-flex;align-items:center;gap:7px;padding:6px 10px;border:1px solid var(--line);border-radius:99px;background:#0d1927;color:var(--muted);font-size:10px;font-weight:800}.dot{width:7px;height:7px;border-radius:50%;background:#73849a}.dot.good{background:var(--good);box-shadow:0 0 10px #80e0b255}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.btn{border:1px solid #35506a;border-radius:7px;padding:8px 11px;background:#14263a;color:#dceafa;font-size:11px;font-weight:700}.btn:hover{border-color:var(--accent);background:#183344}.btn:focus-visible,.nav button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.btn:disabled{opacity:.45;cursor:not-allowed}
+.page{padding-top:20px}.intro{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:16px}.intro h2{font-size:17px;margin:0 0 3px}.intro p{margin:0;color:var(--muted);font-size:11px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card{min-width:0;padding:16px;border:1px solid var(--line);border-radius:10px;background:linear-gradient(145deg,#111e2d,#0d1724);box-shadow:0 8px 24px #0002}.metric-label{font-size:10px;color:var(--muted);font-weight:700;letter-spacing:.4px}.metric{font-size:26px;font-weight:750;letter-spacing:-.8px;margin-top:7px}.metric-sub{font-size:10px;color:var(--muted);margin-top:3px}.section{margin-top:14px}.section-title{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px;font-size:12px}.section-title small{font-size:10px;color:var(--muted);font-weight:500}.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.rows{display:grid;gap:0}.row-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #233449}.row-item:first-child{border-top:0}.row-item strong{font-size:11px}.row-item small{display:block;color:var(--muted);font-size:10px}.state{font-size:9px;font-weight:850;letter-spacing:.5px}.state.good{color:var(--good)}.state.bad{color:var(--bad)}.state.warn{color:var(--warn)}
+.notice{padding:11px 12px;margin:8px 0;border:1px solid #55452c;border-left:3px solid var(--warn);border-radius:7px;background:#211e19;color:#e9d4b4;font-size:11px}.notice.good{border-color:#285644;background:#10231e;color:#b9ead0}.notice.bad{border-color:#68423d;background:#251918;color:#f2c2b8}.muted{color:var(--muted)}.empty{padding:24px;text-align:center;color:var(--muted);font-size:11px;border:1px dashed #34465b;border-radius:8px}
+.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;min-width:540px;font-size:11px}th,td{padding:10px 12px;border-bottom:1px solid #233449;text-align:left;white-space:nowrap}th{background:#0c1623;color:var(--muted);font-size:9px;letter-spacing:.8px;text-transform:uppercase}tr:last-child td{border-bottom:0}td.mono{font-family:ui-monospace,monospace;color:#a9c6df}
+.filter{width:min(260px,100%);padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:#0a1420;color:var(--text);font-size:11px}
+.action-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.action-card{padding:14px;border:1px solid var(--line);border-radius:9px;background:#0d1826}.action-card strong{display:block;font-size:12px}.action-card p{min-height:34px;margin:5px 0 10px;color:var(--muted);font-size:10px}.action-card .btn{width:100%}
+.footer-note{margin-top:16px;color:#70849b;font-size:9px;line-height:1.7}.event{display:grid;grid-template-columns:135px 1fr;gap:10px;padding:10px 0;border-top:1px solid #233449;font-size:10px}.event:first-child{border-top:0}.event time{color:var(--muted);font-variant-numeric:tabular-nums}.event strong{font-weight:650;overflow-wrap:anywhere}
+@media(max-width:1000px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:1fr}}
+@media(max-width:720px){.shell{display:block}aside{position:static;width:100%;height:auto;padding:12px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 5px 10px}.nav-label{display:none}.nav{display:flex;overflow:auto;gap:5px;padding-bottom:2px}.nav button{width:auto;white-space:nowrap;padding:8px 10px}.nav-icon{display:none}.side-foot{display:none}main{padding:14px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.header-actions{flex-wrap:wrap;justify-content:flex-end}header h1{font-size:19px}.action-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:430px){.grid,.action-grid{grid-template-columns:1fr}.intro{align-items:flex-start;flex-direction:column}.event{grid-template-columns:1fr;gap:2px}.status-pill{font-size:9px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<aside>
+  <div class="brand"><div class="brand-mark">S</div><div><strong>SafeNestT Commander</strong><small>DEVICE CONTROL CENTER</small></div></div>
+  <div class="nav-label">WORKSPACE</div>
+  <nav class="nav" id="nav" aria-label="Main navigation"></nav>
+  <div class="side-foot"><a href="/usage">Usage &amp; limits</a><p>Local telemetry · Owner-gated usage controls</p></div>
+</aside>
+<main>
+<header>
+  <div><div class="eyebrow">SAFENESTT / COMMANDER</div><h1 id="heading">Overview</h1></div>
+  <div class="header-actions"><span class="status-pill"><i class="dot" id="status-dot"></i><span id="status">Checking host…</span></span><button class="btn" id="refresh">↻ Refresh</button></div>
+</header>
+<section class="page" id="content" aria-live="polite"><div class="empty">Loading local host telemetry…</div></section>
+</main>
+</div>
+<script>
+"use strict";
+const pages=[["Overview","◫"],["Devices","▣"],["Terminal","⌘"],["Files","▤"],["Desktop","▧"],["Processes","≋"],["Activity & Alerts","◉"],["Audit logs","▤"],["Settings","⚙"]];
+const state={page:"Overview",host:null,processes:[],activity:null,errors:[],updatedAt:null,filter:""};
+const $=id=>document.getElementById(id),content=$("content");
+function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
+function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fmtTime(value){if(!value)return "—";const d=new Date(value);return Number.isNaN(d.getTime())?String(value):d.toLocaleString()}
+function stateClass(value){return value==="active"?"good":value==="failed"||value==="inactive"?"bad":"warn"}
+function badge(text,kind){const e=node("span",text,"state "+(kind||"warn"));return e}
+function card(label,value,sub){const e=node("article","","card");e.append(node("div",label,"metric-label"),node("div",value,"metric"),node("div",sub||"","metric-sub"));return e}
+function section(title,sub){const wrap=node("section","","section"),h=node("h3",title,"section-title");if(sub)h.append(node("small",sub));wrap.append(h);return wrap}
+function panel(title){const e=node("article","","card");e.append(node("h3",title,"section-title"));return e}
+function nav(){const n=$("nav");n.replaceChildren();for(const [name,icon] of pages){const b=node("button",undefined,state.page===name?"active":"");b.type="button";b.setAttribute("aria-current",state.page===name?"page":"false");b.append(node("span",icon,"nav-icon"),node("span",name));b.addEventListener("click",()=>{state.page=name;render()});n.append(b)}}
+function serviceRows(target,services){target.replaceChildren();const expected=["safenestt-commander-ui.service","safenestt-commander-mcp.service","desktop-commander-remote.service"];const received=Array.isArray(services)?services:[];if(!received.length){target.append(node("p","Service health unavailable","muted"));return}for(const name of expected){const s=received.find(item=>item.name===name),status=s?String(s.status||"unknown"):"not reported";const row=node("div","","row-item"),left=node("div");left.append(node("strong",name),node("small","systemd user service"));row.append(left,badge(status.toUpperCase(),stateClass(status)));target.append(row)}if(expected.some(name=>!received.some(item=>item.name===name))||received.some(item=>!expected.includes(item.name)))target.append(node("div","Service monitor update pending. Restart safenestt-commander-ui.service to load the updated service list.","notice"))}
+function renderOverview(){
+ const h=state.host;if(!h){content.append(node("div","Host telemetry unavailable. Use Refresh to retry.","notice bad"));return}
+ const g=node("div","","grid");
+ g.append(card("CPU THREADS",String(h.cpus??"—"),"Logical processors"));
+ g.append(card("MEMORY AVAILABLE",h.freeGiB+" / "+h.totalGiB+" GiB","Free / total RAM"));
+ g.append(card("DISK AVAILABLE",(h.disk?.availableGiB??"—")+" / "+(h.disk?.totalGiB??"—")+" GiB","Root filesystem"));
+ g.append(card("CPU LOAD · 1 MIN",String(h.load?.[0]??"—"),"5m "+(h.load?.[1]??"—")+" · 15m "+(h.load?.[2]??"—")));
+ g.append(card("UPTIME",String(h.uptimeMinutes??"—")+" min","Since last boot"));
+ g.append(card("NETWORK INTERFACES",String((h.interfaces||[]).filter(x=>x.active).length),"Active non-loopback interfaces"));
+ content.append(g);
+ const split=node("div","","split section"),services=panel("Service health"),resource=panel("Host details");
+ const rows=node("div","","rows");serviceRows(rows,state.activity?.services);services.append(rows);
+ resource.append(node("div","Hostname: "+(h.hostname||"—"),"row-item"),node("div","Observed: "+fmtTime(h.observedAt),"row-item"),node("div","Network: "+((h.interfaces||[]).map(x=>x.name).join(", ")||"No active interface reported"),"row-item"));
+ split.append(services,resource);content.append(split);
+ const actions=section("Control surfaces","Read-only status until gateway authorization is implemented");
+ const ag=node("div","","action-grid");
+ for(const [name,desc] of [["Terminal","Remote command execution is not enabled in this dashboard."],["Files","Remote file browsing and transfer are not enabled."],["Desktop","Remote screen viewing and input are not enabled."]]){const a=node("div","","action-card");a.append(node("strong",name),node("p",desc));const b=node("button","Not enabled","btn");b.disabled=true;a.append(b);ag.append(a)}
+ actions.append(ag);content.append(actions);
+ const note=node("p","This dashboard reports local host telemetry. It does not grant remote control or imply that a device is enrolled.","footer-note");content.append(note)
+}
+function renderDevices(){
+ const h=state.host;if(!h){content.append(node("div","Device telemetry unavailable.","notice bad"));return}
+ const p=panel("Registered device");p.append(node("div",h.hostname||"Kali workstation","metric"),node("p","This is the local host serving the Commander dashboard. Enrollment and remote device actions are not exposed by the current API.","muted"));
+ const rows=node("div","","rows");for(const [k,v] of [["CPU threads",h.cpus],["Memory",h.freeGiB+" / "+h.totalGiB+" GiB available"],["Root disk",h.disk?.availableGiB+" / "+h.disk?.totalGiB+" GiB available"],["Uptime",h.uptimeMinutes+" minutes"],["Last telemetry",fmtTime(h.observedAt)]]){const r=node("div","","row-item");r.append(node("strong",k),node("span",String(v??"—"),"muted"));rows.append(r)}p.append(rows);content.append(p);
+ const pending=node("div","","notice");pending.textContent="Additional devices are not enrolled in this local dashboard. No remote access has been assumed or enabled.";content.append(pending)
+}
+function renderProcesses(){
+ const p=panel("Live process snapshot");p.append(node("p","Top processes by CPU from the local operating system. Read-only; this view cannot stop or signal processes.","muted"));
+ const controls=node("div","","intro"),filter=node("input");filter.className="filter";filter.type="search";filter.placeholder="Filter process name or PID";filter.value=state.filter;filter.addEventListener("input",()=>{state.filter=filter.value;drawProcessTable(tableWrap)});controls.append(filter,node("span",(state.processes||[]).length+" captured","muted"));p.append(controls);
+ const tableWrap=node("div","","table-wrap");drawProcessTable(tableWrap);p.append(tableWrap);content.append(p)
+}
+function drawProcessTable(wrap){
+ const q=state.filter.toLowerCase(),items=state.processes.filter(x=>(String(x.pid)+" "+x.name).toLowerCase().includes(q));const t=node("table"),thead=node("thead"),tr=node("tr");for(const label of ["PID","Process","CPU %","RAM %"])tr.append(node("th",label));thead.append(tr);t.append(thead);const body=node("tbody");
+ for(const x of items){const r=node("tr");for(const [v,cls] of [[x.pid,"mono"],[x.name,""],[x.cpu,"mono"],[x.memory,"mono"]])r.append(node("td",String(v??"—"),cls));body.append(r)}
+ if(!items.length){const r=node("tr"),c=node("td","No matching process.","muted");c.colSpan=4;r.append(c);body.append(r)}t.append(body);wrap.replaceChildren(t)
+}
+function renderActivity(auditOnly){
+ const d=state.activity;if(!d){content.append(node("div","Activity feed unavailable.","notice bad"));return}
+ const alerts=section(auditOnly?"Audit coverage":"Active alerts","Observed "+fmtTime(d.observedAt));if(!d.alerts?.length)alerts.append(node("div","No active resource or service warnings were reported.","notice good"));else for(const a of d.alerts)alerts.append(node("div",a.message,"notice"));
+ const services=section("Service health","Current systemd user-service states"),rows=node("div","","card rows");serviceRows(rows,d.services);services.append(rows);
+ const events=section(auditOnly?"Recorded dashboard events":"Recent dashboard activity",auditOnly?"Only events written by this dashboard are shown.":"Most recent startup and dashboard events");const list=node("div","","card");
+ if(!d.events?.length)list.append(node("div","No dashboard events recorded.","empty"));else for(const e of d.events){const row=node("div","","event");row.append(node("time",fmtTime(e.time)),node("strong",e.event));list.append(row)}
+ events.append(list);
+ content.append(alerts,services,events,node("p",d.scope||"Activity scope not provided by the API.","footer-note"));
+ if(auditOnly)content.append(node("div","Audit limitation: this is not a complete record of MCP tool calls, remote desktop actions, file transfers, or terminal commands. Do not treat it as a forensic audit log.","notice"))
+}
+function renderPlaceholder(){
+ const labels={Terminal:["Remote terminal","Remote command execution is not currently exposed by this dashboard API.","Connect an authenticated, scoped terminal gateway before enabling command input."],Files:["Remote files","File listing, upload, download, and editing are not currently exposed here.","Add explicit per-device path scopes, owner authorization, and audit records before enabling file operations."],Desktop:["Remote desktop","Screen streaming and keyboard/mouse control are not currently exposed here.","A verified desktop session broker and explicit session approval are required before enabling control."],Settings:["Commander settings","This page is read-only in the current phase.","Owner identity and usage limits are managed through the protected Usage & Limits page."]};
+ const [title,desc,gate]=labels[state.page],p=panel(title);p.append(node("p",desc,"muted"),node("div",gate,"notice"));const list=node("div","","rows");for(const [k,v] of [["Dashboard API","Local telemetry and read-only activity"],["Authorization","Owner-gated usage endpoints only"],["Remote actions","Disabled / not implemented"],["Audit scope","Dashboard startup events only"]]){const r=node("div","","row-item");r.append(node("strong",k),node("span",v,"muted"));list.append(r)}p.append(list);content.append(p)
+}
+function render(){
+ nav();$("heading").textContent=state.page;content.replaceChildren();
+ if(state.page==="Overview")renderOverview();else if(state.page==="Devices")renderDevices();else if(state.page==="Processes")renderProcesses();else if(state.page==="Activity & Alerts")renderActivity(false);else if(state.page==="Audit logs")renderActivity(true);else renderPlaceholder()
+}
+async function getJson(path){const r=await fetch(path,{cache:"no-store",credentials:"same-origin"});if(!r.ok)throw Error(path+" returned HTTP "+r.status);return r.json()}
+async function refresh(){
+ $("refresh").disabled=true;$("status").textContent="Refreshing…";
+ const results=await Promise.allSettled([getJson("/api/status"),getJson("/api/processes"),getJson("/api/activity")]);
+ state.errors=[];if(results[0].status==="fulfilled")state.host=results[0].value;else{state.host=null;state.errors.push("host")}
+ if(results[1].status==="fulfilled")state.processes=results[1].value.processes||[];else state.errors.push("processes");
+ if(results[2].status==="fulfilled")state.activity=results[2].value;else{state.activity=null;state.errors.push("activity")}
+ state.updatedAt=new Date();$("status").textContent=state.errors.length?"Partial telemetry":"Host online";$("status-dot").className="dot "+(state.errors.length?"warn":"good");
+ $("refresh").disabled=false;render();
+}
+$("refresh").addEventListener("click",refresh);render();refresh();setInterval(refresh,15000);
+</script>
+</body>
+</html>

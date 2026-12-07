@@ -13,7 +13,7 @@ The SaaS mode is an authentication and controlled local-agent foundation, **not 
 - Lists repositories visible to a server-side GitHub token in local mode.
 - Embeds ttyd; this project does not implement a terminal emulator.
 - Tool launcher queues only predefined commands for the local ttyd shell.
-- RZ Agent uses local Ollama through a loopback-only model endpoint, bounded prompts/output, and limited selected-repository context. The default model is the installed `qwen3:1.7b` for responsiveness on constrained hardware. `mistral:7b` is also installed and can be selected with `OLLAMA_MODEL=mistral:7b`, but benchmark it locally first: on this 16 GB CPU-only development machine, a short live inference exceeded the 120-second request timeout under memory pressure. `OLLAMA_MODEL` can be set to any compatible installed model.
+- RZ Agent supports local Ollama (default) and optional OpenRouter inference. Local Ollama keeps prompts on the machine; OpenRouter can route to stronger hosted models, including a zero-cost free-model router. Repository tools and command execution remain governed by the same local allowlists and sandbox.
 - RZ Agent includes bounded read-only tools for a project map, literal source-code search, Git status, and recent commits. Tool output is displayed for review and can be attached to the next model request. It can list/read bounded text files (excluding hidden/secret paths, symlinks, dependencies, and large/binary files), propose a single-file full-content change as a unified diff, and apply that one-file proposal only after explicit user confirmation. Proposals expire after 15 minutes, Python/JSON syntax is checked where applicable, and changes are rejected if the source file changed after review.
 - The AI workbench does not execute commands or tests. Run tests separately through the existing fixed-tool launcher and review results before committing.
 - Write-capable tools (Git fetch and Git pull) require confirmation in the UI and backend.
@@ -61,11 +61,21 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8003
 
 Open http://127.0.0.1:8003/.
 
-### RZ Agent (local Ollama)
+### RZ Agent model provider
 
-Install and start Ollama separately, then ensure the model you want is already downloaded. The default is `qwen3:1.7b`, which can be overridden with `OLLAMA_MODEL`. `OLLAMA_URL` defaults to `http://127.0.0.1:11434`; the app rejects non-loopback model URLs so prompts and repository context are not sent to a remote provider.
+The default provider is local Ollama: install and start Ollama, then ensure the model is downloaded. `OLLAMA_MODEL` defaults to `qwen3:1.7b`; `OLLAMA_URL` defaults to `http://127.0.0.1:11434` and must remain loopback-only.
 
-The dashboard shows model availability and provides a chat panel. When a repository is selected, the assistant receives only a bounded README excerpt, top-level entry names, and a Git status summary. RZ Agent has bounded repository tools for project mapping, literal code search, filename search, safe file reads, Git status/diff/history, and an optional test runner. Code edits remain a separate reviewable-diff workflow.
+To try OpenRouter's free-model router, create an API key in your OpenRouter account and set these values in your private `.env` file:
+
+```dotenv
+RZ_AI_PROVIDER=openrouter
+OPENROUTER_MODEL=openrouter/free
+OPENROUTER_API_KEY=your_key_here
+```
+
+Restart Dev Terminal after changing `.env`. The free router selects an available free model that supports the request's needed features; which exact model answers can vary. Free models can be stronger at reasoning and tool selection than a tiny local model such as `qwen3:1.7b`, but availability, latency, and rate limits vary, so measure it on your actual tasks. The free tier currently advertises 50 requests/day. OpenRouter sends prompts and bounded repository context to a remote provider; never include secrets or private data you do not want sent remotely. The key stays server-side and must never be put in frontend code or committed.
+
+The dashboard shows provider configuration and provides a chat panel. When a repository is selected, the assistant receives only a bounded README excerpt, top-level entry names, and a Git status summary. RZ Agent has bounded repository tools for project mapping, literal code search, filename search, safe file reads, Git status/diff/history, and an optional test runner. Code edits remain a separate reviewable-diff workflow.
 
 #### Optional MCP connections
 

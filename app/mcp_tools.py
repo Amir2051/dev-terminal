@@ -8,6 +8,7 @@ is implemented because starting an MCP process executes code as the app's OS use
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import re
 import httpx
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from mcp import ClientSession
 try:
@@ -98,11 +99,23 @@ def _tool_key(server_name: str, tool_name: str) -> str:
 
 
 async def _with_session(server: dict[str, Any], operation):
+    """Run one MCP operation using the SDK-supported HTTP client injection API."""
     async with asyncio.timeout(12):
-        async with streamable_http_client(server["url"], headers=_headers(server), timeout=8, sse_read_timeout=8) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                return await operation(session)
+        # The installed MCP SDK accepts an httpx.AsyncClient, not headers/timeout
+        # keyword arguments on streamable_http_client itself. Configure transport
+        # headers and timeouts on the client, and disable redirects so credentials
+        # are never forwarded to a redirect target.
+        async with httpx.AsyncClient(
+            headers=_headers(server),
+            timeout=httpx.Timeout(8.0, connect=3.0),
+            follow_redirects=False,
+        ) as http_client:
+            async with streamable_http_client(
+                server["url"], http_client=http_client
+            ) as (read_stream, write_stream, _):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await operation(session)
 
 
 async def discover_tools() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
@@ -152,6 +165,104 @@ async def discover_tools() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
             if server_status.get("name") == "github" and server_status.get("status") == "connected":
                 server_status["tools"] = str(int(server_status.get("tools", "0")) + 2)
     return schemas, status
+
+
+async def _github_code_search_fallback(query: str, token: str) -> str | None:
+    """Search a bounded set of text blobs in one explicitly qualified repository.
+
+    GitHub's code-search endpoint can return zero matches with incomplete_results
+    for private repositories. In that case, use read-only repository/tree/blob APIs
+    with the same token, never Git or a shell, and skip secret/config/build paths.
+    """
+    match = re.search(r"\brepo:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\b", query, re.IGNORECASE)
+    if not match:
+        return None
+    owner, repo = match.group(1), match.group(2)
+    term = re.sub(r"\s+repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\s*$", "", query, flags=re.IGNORECASE).strip().strip('`\"')
+    if len(term) < 2:
+        return None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=3.0), follow_redirects=False, headers=headers) as client:
+            meta_response = await client.get(base)
+            if meta_response.status_code != 200:
+                return json.dumps({"total_count": 0, "items": [], "incomplete_results": True,
+                                   "fallback_error": f"Repository metadata request failed (HTTP {meta_response.status_code})."})
+            meta = meta_response.json()
+            branch = meta.get("default_branch") if isinstance(meta, dict) else None
+            if not isinstance(branch, str) or not branch:
+                return None
+            tree_response = await client.get(f"{base}/git/trees/{quote(branch, safe='')}?recursive=1")
+            if tree_response.status_code != 200:
+                return json.dumps({"total_count": 0, "items": [], "incomplete_results": True,
+                                   "fallback_error": f"Repository tree request failed (HTTP {tree_response.status_code})."})
+            tree_payload = tree_response.json()
+            entries = tree_payload.get("tree", []) if isinstance(tree_payload, dict) else []
+            if not isinstance(entries, list):
+                return None
+            allowed_suffixes = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".md", ".json", ".yaml", ".yml", ".toml", ".sh", ".sql", ".html", ".css", ".txt", ".ini", ".cfg"}
+            blocked_parts = {".git", ".github", "node_modules", "vendor", "dist", "build", "coverage", "__pycache__", ".venv", "venv", "secrets", "credentials"}
+            candidates = []
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("type") != "blob":
+                    continue
+                path = entry.get("path")
+                size = entry.get("size", 0)
+                sha = entry.get("sha")
+                if not isinstance(path, str) or not isinstance(sha, str) or not isinstance(size, int) or size > 300_000:
+                    continue
+                lower = path.lower()
+                parts = set(lower.split("/"))
+                name = lower.rsplit("/", 1)[-1]
+                if parts & blocked_parts or name.startswith(".env") or any(x in name for x in ("secret", "credential", "private_key", "lock.")):
+                    continue
+                if Path(name).suffix not in allowed_suffixes:
+                    continue
+                candidates.append({"path": path, "sha": sha, "size": size})
+            # Stable ordering prioritizes source code over docs/config, while keeping
+            # requests and total response size bounded for a local agent.
+            candidates.sort(key=lambda x: (Path(x["path"]).suffix not in {".py", ".ts", ".tsx", ".js", ".jsx", ".sql", ".sh"}, x["path"].count("/"), x["path"]))
+            scan = candidates[:80]
+            semaphore = asyncio.Semaphore(6)
+            needle = term.casefold()
+            async def inspect(entry):
+                async with semaphore:
+                    try:
+                        response = await client.get(f"{base}/git/blobs/{entry['sha']}")
+                        if response.status_code != 200:
+                            return None
+                        payload = response.json()
+                        if not isinstance(payload, dict) or payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+                            return None
+                        raw = base64.b64decode(payload["content"], validate=False)
+                        content = raw.decode("utf-8", errors="replace")
+                        if needle not in content.casefold():
+                            return None
+                        lines = []
+                        for line_no, line in enumerate(content.splitlines(), 1):
+                            if needle in line.casefold():
+                                lines.append({"line": line_no, "text": line[:240]})
+                                if len(lines) >= 5:
+                                    break
+                        return {"name": entry["path"].rsplit("/", 1)[-1], "path": entry["path"],
+                                "sha": entry["sha"], "repository": {"full_name": f"{owner}/{repo}"}, "matches": lines}
+                    except (httpx.HTTPError, ValueError, UnicodeError):
+                        return None
+            results = await asyncio.gather(*(inspect(entry) for entry in scan))
+            found = [item for item in results if item is not None]
+            return json.dumps({"source": "bounded GitHub repository tree/blob fallback", "query": term,
+                               "total_count": len(found), "items": found[:30],
+                               "incomplete_results": bool(tree_payload.get("truncated")) or len(candidates) > len(scan),
+                               "files_scanned": len(scan), "candidate_files": len(candidates)},
+                              ensure_ascii=False, separators=(",", ":"))[:14000]
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
+        return json.dumps({"total_count": 0, "items": [], "incomplete_results": True,
+                           "fallback_error": "Read-only repository content fallback failed or timed out."})
 
 
 async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
@@ -255,6 +366,7 @@ async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
         repos: list[dict[str, Any]] = []
         seen: set[str] = set()
         total_count = None
+        search_incomplete = False
         pages_checked = 0
         for page in range(1, max_pages + 1):
             raw = await call_tool("mcp__github__search_repositories", {"query": query.strip(), "perPage": 10, "page": page})
@@ -269,6 +381,7 @@ async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
             pages_checked += 1
             if total_count is None:
                 total_count = payload.get("total_count")
+            search_incomplete = search_incomplete or payload.get("incomplete_results") is True
             for repo in payload["items"]:
                 if not isinstance(repo, dict):
                     continue
@@ -281,9 +394,10 @@ async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
                 repos.append({key: repo[key] for key in ("full_name", "private") if key in repo})
             if not payload["items"] or (isinstance(total_count, int) and len(repos) >= total_count):
                 break
-        complete = isinstance(total_count, int) and len(repos) >= total_count
+        complete = isinstance(total_count, int) and len(repos) >= total_count and not search_incomplete
         return json.dumps({"query": query.strip(), "total_count": total_count, "collected": len(repos),
-                           "pages_checked": pages_checked, "complete": complete, "repositories": repos},
+                           "pages_checked": pages_checked, "complete": complete,
+                           "incomplete_results": search_incomplete, "repositories": repos},
                           ensure_ascii=False, separators=(",", ":"))[:16000]
     for server in servers:
         prefix = f"mcp__{server['name']}__"
@@ -299,11 +413,20 @@ async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
                 blocks = []
                 is_repository_search = tool.name == "search_repositories"
                 for item in getattr(result, "content", []) or []:
-                    if getattr(item, "type", None) == "text":
+                    content_type = getattr(item, "type", None)
+                    # Some GitHub MCP tools return file contents as an embedded resource
+                    # alongside a short text status message. Ignoring resource blocks makes
+                    # file retrieval appear successful while discarding the actual source.
+                    if content_type == "resource":
+                        resource = getattr(item, "resource", None)
+                        resource_text = getattr(resource, "text", None)
+                        if isinstance(resource_text, str):
+                            blocks.append(resource_text[: (256_000 if is_repository_search else 8_000)])
+                    elif content_type == "text":
                         # Repository search is JSON: truncating before parsing can corrupt the
                         # first page when descriptions are long. Bound the raw payload, parse it,
                         # then return a compact allowlisted projection below.
-                        limit = 256_000 if is_repository_search else 4_000
+                        limit = 256_000 if is_repository_search else 8_000
                         blocks.append(str(getattr(item, "text", ""))[:limit])
                 if getattr(result, "isError", False):
                     return "MCP tool reported an error: " + "\n".join(blocks)[:6000]
@@ -330,6 +453,22 @@ async def call_tool(tool_key: str, arguments: dict[str, Any]) -> str:
                                    "incomplete_results": payload.get("incomplete_results"),
                                    "items": compact_items}
                         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))[:8000]
+                if tool_key == "mcp__github__search_code":
+                    try:
+                        search_payload = json.loads(raw_output)
+                    except (json.JSONDecodeError, TypeError):
+                        search_payload = None
+                    needs_fallback = (
+                        isinstance(search_payload, dict)
+                        and isinstance(search_payload.get("items"), list)
+                        and (not search_payload["items"] or search_payload.get("incomplete_results") is True)
+                    )
+                    query = arguments.get("query")
+                    token = (os.getenv("RZ_GITHUB_MCP_TOKEN") or os.getenv("GITHUB_TOKEN") or "").strip()
+                    if needs_fallback and isinstance(query, str) and token and re.search(r"\brepo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\b", query, re.IGNORECASE):
+                        fallback = await _github_code_search_fallback(query, token)
+                        if fallback:
+                            return fallback
                 return raw_output[:8000]
             return "MCP tool rejected: it is not in this server's explicit read-only allowlist."
         except TimeoutError:

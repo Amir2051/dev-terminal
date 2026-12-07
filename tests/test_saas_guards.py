@@ -158,9 +158,75 @@ def test_tool_queue_stores_structured_tool_id_not_shell_command(monkeypatch, tmp
     response = client.post("/api/tools/queue", json={"tool_id": "git-status", "project": "safe-project"})
 
     assert response.status_code == 200
-    assert main._command_queue[-1] == {"tool_id": "git-status", "project": "safe-project"}
-    assert "command" not in main._command_queue[-1]
+    queued = main._command_queue[-1]
+    assert queued["tool_id"] == "git-status"
+    assert queued["project"] == "safe-project"
+    assert queued["event_id"]
+    assert queued["command_preview"] == "git status --short --branch"
+    assert "command" not in queued
     assert "cd --" not in str(main._command_queue[-1])
+
+
+def test_pytest_preview_matches_the_interpreter_the_shell_will_use(tmp_path):
+    assert main._tool_command_preview("pytest", tmp_path) == "python3 -m pytest -q"
+
+    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\\nexit 0\\n")
+    venv_python.chmod(0o755)
+    assert main._tool_command_preview("pytest", tmp_path) == "venv/bin/python -m pytest -q"
+
+    project_python = tmp_path / ".venv" / "bin" / "python"
+    project_python.parent.mkdir(parents=True)
+    project_python.write_text("#!/bin/sh\\nexit 0\\n")
+    project_python.chmod(0o755)
+    assert main._tool_command_preview("pytest", tmp_path) == ".venv/bin/python -m pytest -q"
+
+
+def test_tool_catalog_exposes_safe_git_inspection_actions(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    client = TestClient(main.app, base_url="http://localhost")
+
+    response = client.get("/api/tools")
+
+    assert response.status_code == 200
+    tools = {item["id"]: item for item in response.json()["tools"]}
+    expected = {"git-diff-check", "git-changed-files", "git-untracked", "git-branches", "git-head-summary"}
+    assert expected <= tools.keys()
+    assert all(tools[tool_id]["needs_project"] is True for tool_id in expected)
+    assert all(tools[tool_id]["write"] is False for tool_id in expected)
+    assert all(tools[tool_id]["category"] == "Git" for tool_id in expected)
+
+
+def test_pytest_queue_rejects_repository_without_test_files(monkeypatch, tmp_path):
+    project = tmp_path / "no-tests"
+    (project / ".git").mkdir(parents=True)
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(main, "_command_queue", deque(maxlen=20))
+    client = TestClient(main.app, base_url="http://localhost")
+
+    response = client.post("/api/tools/queue", json={"tool_id": "pytest", "project": "no-tests"})
+
+    assert response.status_code == 400
+    assert "No Python pytest test files" in response.json()["detail"]
+    assert not main._command_queue
+
+
+def test_pytest_queue_accepts_repository_with_test_files(monkeypatch, tmp_path):
+    project = tmp_path / "with-tests"
+    (project / ".git").mkdir(parents=True)
+    (project / "tests").mkdir()
+    (project / "tests" / "test_example.py").write_text("def test_ok(): pass\n")
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(main, "_command_queue", deque(maxlen=20))
+    client = TestClient(main.app, base_url="http://localhost")
+
+    response = client.post("/api/tools/queue", json={"tool_id": "pytest", "project": "with-tests"})
+
+    assert response.status_code == 200
+    assert main._command_queue[-1]["project"] == "with-tests"
 
 
 def test_write_tool_still_requires_confirmation(monkeypatch, tmp_path):
@@ -211,6 +277,7 @@ def test_project_path_rejects_symlink_and_path_traversal(monkeypatch, tmp_path):
     outside = tmp_path / "outside"
     (outside / ".git").mkdir(parents=True)
     (projects / "real-project" / ".git").mkdir(parents=True)
+    (projects / ".pyenv" / ".git").mkdir(parents=True)
     (projects / "linked-project").symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(main, "PROJECTS_DIR", projects)
 
@@ -218,10 +285,25 @@ def test_project_path_rejects_symlink_and_path_traversal(monkeypatch, tmp_path):
         main._project_path("../outside")
     with pytest.raises(HTTPException) as symlink:
         main._project_path("linked-project")
+    with pytest.raises(HTTPException) as hidden:
+        main._project_path(".pyenv")
 
     assert traversal.value.status_code == 400
     assert symlink.value.status_code == 400
+    assert hidden.value.status_code == 400
     assert main._project_path("real-project") == projects / "real-project"
+
+
+def test_project_listing_excludes_hidden_git_directories(monkeypatch, tmp_path):
+    projects = tmp_path / "projects"
+    (projects / "real-project" / ".git").mkdir(parents=True)
+    (projects / ".pyenv" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(main, "PROJECTS_DIR", projects)
+
+    names = {item["name"] for item in main._list_projects()}
+
+    assert "real-project" in names
+    assert ".pyenv" not in names
 
 
 def test_workspace_routes_require_authentication(monkeypatch):
@@ -479,3 +561,273 @@ def test_workspace_select_policy_allows_owner_to_read_new_workspace_before_membe
     assert 'owner_id = (select auth.uid()) or private.is_workspace_member(id)' in sql
     assert 'with check' not in sql
     assert 'service_role' not in sql
+
+
+def test_terminal_activity_tracks_queue_start_and_completion(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "TERMINAL_QUEUE_TOKEN", "test-terminal-token")
+    monkeypatch.setattr(main, "_command_queue", deque(maxlen=20))
+    monkeypatch.setattr(main, "_activity_events", deque(maxlen=100))
+    client = TestClient(main.app, base_url="http://localhost")
+
+    queued = client.post("/api/tools/queue", json={"tool_id": "pwd"})
+    assert queued.status_code == 200
+    event_id = queued.json()["event_id"]
+    assert client.get("/api/activity").json()["events"][0]["phase"] == "queued"
+
+    headers = {"X-Terminal-Queue-Token": "test-terminal-token"}
+    running = client.post("/api/terminal/activity", headers=headers,
+                          json={"event_id": event_id, "phase": "running"})
+    assert running.status_code == 200
+    completed = client.post("/api/terminal/activity", headers=headers,
+                            json={"event_id": event_id, "phase": "completed", "exit_code": 0})
+    assert completed.status_code == 200
+    event = client.get("/api/activity").json()["events"][0]
+    assert event["phase"] == "completed"
+    assert event["exit_code"] == 0
+
+
+def test_terminal_activity_rejects_bad_token_and_unknown_event(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "TERMINAL_QUEUE_TOKEN", "test-terminal-token")
+    monkeypatch.setattr(main, "_activity_events", deque(maxlen=100))
+    client = TestClient(main.app, base_url="http://localhost")
+    payload = {"event_id": "event-id-long-enough", "phase": "running"}
+    denied = client.post("/api/terminal/activity", headers={"X-Terminal-Queue-Token": "wrong"}, json=payload)
+    assert denied.status_code == 403
+    missing = client.post("/api/terminal/activity", headers={"X-Terminal-Queue-Token": "test-terminal-token"}, json=payload)
+    assert missing.status_code == 404
+
+
+def test_github_repo_creation_requires_explicit_confirmation(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "GITHUB_TOKEN", "test-token")
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/create", json={"name": "rz-test-repo", "confirmed": False})
+    assert response.status_code == 400
+    assert "Explicit confirmation" in response.json()["detail"]
+
+
+def test_github_repo_creation_rejects_invalid_names(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/create", json={"name": "../unsafe", "confirmed": True})
+    assert response.status_code == 422
+
+
+def test_new_file_proposal_rejects_path_traversal_before_model_call(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/propose-create-file", json={"project": "fixture", "path": "../outside.py", "instructions": "write code"})
+    assert response.status_code == 400
+
+
+def test_new_file_proposal_cannot_overwrite_existing_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    (tmp_path / "existing.py").write_text("print('safe')\n")
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/propose-create-file", json={"project": "fixture", "path": "existing.py", "instructions": "replace it"})
+    assert response.status_code == 409
+    assert (tmp_path / "existing.py").read_text() == "print('safe')\n"
+
+
+def test_github_clone_requires_explicit_confirmation(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/clone", json={"full_name": "owner/repo", "target_name": "repo", "confirmed": False})
+    assert response.status_code == 400
+    assert "Explicit confirmation" in response.json()["detail"]
+
+
+def test_github_clone_rejects_path_like_names(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/clone", json={"full_name": "owner/repo", "target_name": "../unsafe", "confirmed": True})
+    assert response.status_code == 422
+
+
+def test_new_file_proposal_requires_approval_then_creates_only_new_file(monkeypatch, tmp_path):
+    import json
+
+    class FakeResponse:
+        status_code = 200
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"message": {"content": json.dumps({"new_content": "print('hello')"})}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def post(self, *args, **kwargs): return FakeResponse()
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    (tmp_path / "src").mkdir()
+    client = TestClient(main.app, base_url="http://localhost")
+    proposed = client.post("/api/ai/propose-create-file", json={"project": "fixture", "path": "src/new.py", "instructions": "print hello"})
+    assert proposed.status_code == 200, proposed.text
+    assert not (tmp_path / "src/new.py").exists()
+    proposal_id = proposed.json()["proposal_id"]
+    denied = client.post("/api/ai/apply-create-file", json={"proposal_id": proposal_id, "confirmed": False})
+    assert denied.status_code == 400
+    applied = client.post("/api/ai/apply-create-file", json={"proposal_id": proposal_id, "confirmed": True})
+    assert applied.status_code == 200, applied.text
+    assert (tmp_path / "src/new.py").read_text() == "print('hello')"
+
+
+def test_github_clone_uses_argument_vector_and_approved_target(monkeypatch, tmp_path):
+    import subprocess
+
+    captured = {}
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        target = Path(args[-1])
+        target.mkdir()
+        (target / ".git").mkdir()
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    from pathlib import Path
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(main, "GITHUB_TOKEN", "")
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/clone", json={"full_name": "owner/repo", "target_name": "local-repo", "confirmed": True})
+    assert response.status_code == 200, response.text
+    assert response.json()["cloned"] is True
+    assert captured["args"][:3] == ["git", "clone", "--"]
+    assert "shell" not in captured["kwargs"]
+    assert (tmp_path / "local-repo" / ".git").is_dir()
+
+
+def test_github_repo_creation_uses_confirmed_private_payload(monkeypatch):
+    class FakeResponse:
+        status_code = 201
+        def json(self):
+            return {"full_name": "test-owner/new-project", "html_url": "https://github.com/test-owner/new-project", "clone_url": "https://github.com/test-owner/new-project.git", "private": True, "default_branch": "main"}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def post(self, url, **kwargs):
+            assert url == "https://api.github.com/user/repos"
+            assert kwargs["json"]["private"] is True
+            assert kwargs["json"]["auto_init"] is True
+            return FakeResponse()
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/repos/create", json={"name": "new-project", "private": True, "confirmed": True})
+    assert response.status_code == 200, response.text
+    assert response.json()["created"] is True
+    assert response.json()["full_name"] == "test-owner/new-project"
+
+
+def test_multi_file_work_proposes_coordinated_diff_without_writing(monkeypatch, tmp_path):
+    import json
+
+    class FakeResponse:
+        status_code = 200
+        def raise_for_status(self): return None
+        def json(self):
+            return {"message": {"content": json.dumps({"files": [
+                {"path": "app.py", "new_content": "def add(a, b):\n    return a + b\n"},
+                {"path": "test_app.py", "new_content": "from app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"},
+            ]})}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def post(self, *args, **kwargs): return FakeResponse()
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    (tmp_path / "app.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_app.py").write_text("from app import add\n\ndef test_add():\n    assert add(5, 3) == 2\n")
+    client = TestClient(main.app, base_url="http://localhost")
+    proposed = client.post("/api/ai/propose-work", json={"project": "fixture", "paths": ["app.py", "test_app.py"], "instructions": "Implement addition and update the unit test."})
+    assert proposed.status_code == 200, proposed.text
+    assert len(proposed.json()["files"]) == 2
+    assert "app.py" in proposed.json()["diff"] and "test_app.py" in proposed.json()["diff"]
+    assert "return a - b" in (tmp_path / "app.py").read_text()
+    assert "assert add(5, 3) == 2" in (tmp_path / "test_app.py").read_text()
+    denied = client.post("/api/ai/apply-work", json={"proposal_id": proposed.json()["proposal_id"], "confirmed": False})
+    assert denied.status_code == 400
+
+
+def test_multi_file_work_applies_only_after_confirmation_and_checks_all_originals(monkeypatch, tmp_path):
+    import json
+
+    class FakeResponse:
+        status_code = 200
+        def raise_for_status(self): return None
+        def json(self):
+            return {"message": {"content": json.dumps({"files": [
+                {"path": "app.py", "new_content": "def add(a, b):\n    return a + b\n"},
+                {"path": "test_app.py", "new_content": "def test_add():\n    assert 2 + 3 == 5\n"},
+            ]})}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def post(self, *args, **kwargs): return FakeResponse()
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    (tmp_path / "app.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "test_app.py").write_text("def test_add():\n    assert 2 - 3 == -1\n")
+    client = TestClient(main.app, base_url="http://localhost")
+    proposed = client.post("/api/ai/propose-work", json={"project": "fixture", "paths": ["app.py", "test_app.py"], "instructions": "Implement addition and tests."})
+    assert proposed.status_code == 200, proposed.text
+    proposal_id = proposed.json()["proposal_id"]
+    (tmp_path / "test_app.py").write_text("# changed after review\n")
+    conflict = client.post("/api/ai/apply-work", json={"proposal_id": proposal_id, "confirmed": True})
+    assert conflict.status_code == 409
+    assert "return a - b" in (tmp_path / "app.py").read_text()
+    (tmp_path / "test_app.py").write_text("def test_add():\n    assert 2 - 3 == -1\n")
+    applied = client.post("/api/ai/apply-work", json={"proposal_id": proposal_id, "confirmed": True})
+    assert applied.status_code == 200, applied.text
+    assert "return a + b" in (tmp_path / "app.py").read_text()
+    assert "assert 2 + 3 == 5" in (tmp_path / "test_app.py").read_text()
+
+
+def test_multi_file_work_rejects_destructive_rewrite_without_explicit_request(monkeypatch, tmp_path):
+    import json
+
+    class FakeResponse:
+        status_code = 200
+        def raise_for_status(self): return None
+        def json(self):
+            return {"message": {"content": json.dumps({"files": [
+                {"path": "app.py", "new_content": "def safe():\n    return True\n"},
+            ]})}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def post(self, *args, **kwargs): return FakeResponse()
+
+    original = "\n".join(f"def function_{i}(): return {i}" for i in range(25)) + "\n"
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "_project_path", lambda name: tmp_path)
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    (tmp_path / "app.py").write_text(original)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/propose-work", json={"project": "fixture", "paths": ["app.py"], "instructions": "Add a short docstring only; preserve all existing functions."})
+    assert response.status_code == 422
+    assert "remove or alter too much existing code" in response.json()["detail"]
+    assert (tmp_path / "app.py").read_text() == original

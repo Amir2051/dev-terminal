@@ -43,6 +43,7 @@ class FakeAsyncClient:
 
 def test_ai_status_reports_local_model_without_exposing_other_services(monkeypatch):
     monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:1.7b")
     monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
     client = TestClient(main.app, base_url="http://localhost")
     response = client.get("/api/ai/status")
@@ -61,6 +62,89 @@ def test_ai_chat_uses_local_model_and_bounded_prompt(monkeypatch):
     assert response.json()["answer"] == "Use a focused unit test."
     assert response.json()["provider"] == "ollama"
     assert response.json()["context_project"] is None
+
+def test_ai_chat_runs_user_requested_bash_in_selected_repository(monkeypatch, tmp_path):
+    project = tmp_path / "sample-repo"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / "README.md").write_text("sample test repository", encoding="utf-8")
+
+    class BashToolClient(FakeAsyncClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                tools = kwargs["json"]["tools"]
+                assert any(item["function"]["name"] == "run_bash" for item in tools)
+                return FakeResponse({"message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "run_bash", "arguments": {"command": "printf 'agent-shell-ok\\n'; pwd"}}}
+                ]}})
+            return FakeResponse({"message": {"role": "assistant", "content": "The Bash command ran successfully."}})
+
+    async def no_mcp_tools():
+        return ([], [])
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(main, "discover_mcp_tools", no_mcp_tools)
+    monkeypatch.setattr(main.httpx, "AsyncClient", BashToolClient)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/chat", json={
+        "prompt": "Run the bash diagnostic command I requested: print a marker and show the current directory.",
+        "project": "sample-repo",
+    })
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["answer"] == "The Bash command ran successfully."
+    assert payload["tools_used"][0]["tool"] == "run_bash"
+    assert "agent-shell-ok" in payload["tools_used"][0]["summary"]
+    assert "Exit code: 0" in payload["tools_used"][0]["summary"]
+
+
+def test_explicit_bash_command_runs_without_relying_on_model_tool_choice(monkeypatch, tmp_path):
+    project = tmp_path / "sample-repo"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / "README.md").write_text("sample test repository", encoding="utf-8")
+
+    async def no_mcp_tools():
+        return ([], [])
+
+    class UnexpectedModelCall:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("explicit shell commands should route deterministically")
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(main, "discover_mcp_tools", no_mcp_tools)
+    monkeypatch.setattr(main.httpx, "AsyncClient", UnexpectedModelCall)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/chat", json={
+        "prompt": "Run bash command: printf 'explicit-shell-ok'; pwd",
+        "project": "sample-repo",
+    })
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert "explicit-shell-ok" in payload["answer"]
+    assert "Exit code: 0" in payload["answer"]
+    assert str(project) in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "run_bash"
+
+
+def test_agent_bash_blocks_destructive_and_secret_access_commands(monkeypatch, tmp_path):
+    project = tmp_path / "sample-repo"
+    project.mkdir()
+    (project / ".git").mkdir()
+    monkeypatch.setattr(main, "PROJECTS_DIR", tmp_path)
+
+    import asyncio
+    for command in ("rm -rf .", "git push origin main", "cat .env", "sudo id"):
+        output = asyncio.run(main._execute_agent_tool("run_bash", {"command": command}, "sample-repo"))
+        assert output.startswith("Rejected by local shell safety policy")
+
 
 def test_ai_chat_returns_verified_inventory_without_another_slow_model_turn(monkeypatch):
     class InventoryToolClient(FakeAsyncClient):
@@ -88,20 +172,48 @@ def test_ai_chat_returns_verified_inventory_without_another_slow_model_turn(monk
     response = client.post("/api/ai/chat", json={"prompt": "List all GitHub repositories in my account"})
     assert response.status_code == 200
     payload = response.json()
-    assert "Collected: 2" in payload["answer"]
-    assert "Complete: yes" in payload["answer"]
-    assert "Private repositories in collected results: 1" in payload["answer"]
+    assert "Collected by GitHub: 2" in payload["answer"]
+    assert "API scan complete: yes" in payload["answer"]
+    assert "Response list truncated: no" in payload["answer"]
+    assert "Private repositories in returned results: 1" in payload["answer"]
     assert "owner/one" in payload["answer"] and "owner/two" in payload["answer"]
     assert payload["tools_used"][0]["tool"] == "mcp__github__list_accessible_repositories"
 
 
-def test_ai_chat_limits_repository_inventory_to_deterministic_mcp_tool(monkeypatch):
-    seen_tools = []
-
-    class InventorySchemaClient(FakeAsyncClient):
+def test_ai_chat_reports_when_inventory_response_list_is_truncated(monkeypatch):
+    class InventoryToolClient(FakeAsyncClient):
         async def post(self, url, **kwargs):
-            seen_tools.extend(kwargs["json"].get("tools", []))
-            return FakeResponse({"message": {"role": "assistant", "content": "I will inventory the repositories."}})
+            return FakeResponse({"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "mcp__github__list_accessible_repositories", "arguments": {}}}
+            ]}})
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {"name": "mcp__github__list_accessible_repositories", "description": "inventory", "parameters": {"type": "object", "properties": {}}}}],
+                [{"name": "github", "status": "connected", "tools": "15"}])
+
+    async def fake_inventory(name, args):
+        return json.dumps({"source": "GitHub REST API /user/repos", "collected": 4,
+                           "returned": 2, "repositories_truncated": True, "pages_checked": 1,
+                           "complete": True, "repositories": [
+                               {"full_name": "owner/one", "private": False},
+                               {"full_name": "owner/two", "private": True}]})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_inventory)
+    monkeypatch.setattr(main.httpx, "AsyncClient", InventoryToolClient)
+    response = TestClient(main.app, base_url="http://localhost").post(
+        "/api/ai/chat", json={"prompt": "List all GitHub repositories in my account"})
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Collected by GitHub: 4; listed in response: 2" in answer
+    assert "API scan complete: yes" in answer
+    assert "Response list truncated: yes" in answer
+    assert "owner/one" in answer and "owner/two" in answer
+
+
+def test_ai_chat_calls_repository_inventory_deterministically(monkeypatch):
+    calls = []
 
     async def fake_discovery():
         return ([
@@ -111,13 +223,22 @@ def test_ai_chat_limits_repository_inventory_to_deterministic_mcp_tool(monkeypat
             {"type": "function", "function": {"name": "mcp__github__search_code", "description": "Search code", "parameters": {"type": "object", "properties": {}}}},
         ], [{"name": "github", "status": "connected", "tools": "15"}])
 
+    async def fake_inventory(name, args):
+        calls.append((name, args))
+        return json.dumps({"source": "GitHub REST API /user/repos", "collected": 1,
+                           "returned": 1, "pages_checked": 1, "complete": True,
+                           "repositories": [{"full_name": "owner/repo", "private": False}]})
+
     monkeypatch.setattr(main, "APP_MODE", "local")
     monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
-    monkeypatch.setattr(main.httpx, "AsyncClient", InventorySchemaClient)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_inventory)
     client = TestClient(main.app, base_url="http://localhost")
     response = client.post("/api/ai/chat", json={"prompt": "List all GitHub repositories in my account"})
     assert response.status_code == 200
-    assert [item["function"]["name"] for item in seen_tools] == ["mcp__github__list_accessible_repositories"]
+    payload = response.json()
+    assert "owner/repo" in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "mcp__github__list_accessible_repositories"
+    assert calls == [("mcp__github__list_accessible_repositories", {})]
 
 
 def test_ai_chat_call_word_does_not_trigger_repository_inventory(monkeypatch):
@@ -129,7 +250,11 @@ def test_ai_chat_call_word_does_not_trigger_repository_inventory(monkeypatch):
             return FakeResponse({"message": {"content": "Ready to inspect the file."}})
 
     async def fake_discovery():
-        names = ["mcp__github__list_accessible_repositories", "mcp__github__get_file_contents", "mcp__github__search_code"]
+        # Put source retrieval beyond the old first-10 schema slice. Explicit
+        # GitHub requests must still expose it to the model.
+        names = ["mcp__github__list_accessible_repositories"]
+        names.extend(f"mcp__github__tool_{i}" for i in range(11))
+        names.extend(["mcp__github__get_file_contents", "mcp__github__search_code", "mcp__github__list_issues"])
         schemas = [{"type": "function", "function": {"name": name, "description": name,
                    "parameters": {"type": "object", "properties": {}}}} for name in names]
         return schemas, [{"name": "github", "status": "connected", "tools": "15"}]
@@ -144,6 +269,257 @@ def test_ai_chat_call_word_does_not_trigger_repository_inventory(monkeypatch):
     offered = [item["function"]["name"] for item in seen_tools]
     assert "mcp__github__get_file_contents" in offered
     assert offered != ["mcp__github__list_accessible_repositories"]
+
+
+def test_ai_chat_routes_explicit_github_file_reads_without_relying_on_model(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__get_file_contents", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {
+                "owner": {"type": "string"}, "repo": {"type": "string"}, "path": {"type": "string"}
+            }, "required": ["owner", "repo"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        calls.append((name, args))
+        return "successfully downloaded text file\\n# dev-terminal\\n\\nVerified README contents."
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/chat", json={
+        "prompt": "Use GitHub MCP to fetch README.md from Amir2051/dev-terminal",
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "# dev-terminal" in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "mcp__github__get_file_contents"
+    assert calls == [("mcp__github__get_file_contents", {
+        "owner": "Amir2051", "repo": "dev-terminal", "path": "README.md"
+    })]
+
+
+def test_ai_chat_routes_explicit_github_code_search_without_relying_on_model(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_code", "description": "Search GitHub code",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        calls.append((name, args))
+        return json.dumps({"incomplete_results": False, "items": [
+            {"name": "main.py", "path": "app/main.py", "repository": {"full_name": "Amir2051/dev-terminal"}}
+        ], "total_count": 1})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": 'Use GitHub MCP to search code for "mcp__github__search_code" in repo:Amir2051/dev-terminal',
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "Amir2051/dev-terminal/app/main.py" in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "mcp__github__search_code"
+    assert calls == [("mcp__github__search_code", {
+        "query": "mcp__github__search_code repo:Amir2051/dev-terminal", "perPage": 30,
+        "fields": ["name", "path", "repository", "sha"],
+    })]
+
+
+def test_ai_chat_parses_unquoted_code_terms_and_preserves_repository_filter(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_code", "description": "Search GitHub code",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        calls.append((name, args))
+        return json.dumps({"incomplete_results": False, "items": [
+            {"name": "main.py", "path": "app/main.py", "sha": "abcdef0123456789",
+             "repository": "Amir2051/dev-terminal"}
+        ], "total_count": 1})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": "Use GitHub MCP to search code for local_ai_chat in repo:Amir2051/dev-terminal",
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "Total matches reported: 1" in payload["answer"]
+    assert "GitHub marked results incomplete: no" in payload["answer"]
+    assert "https://github.com/Amir2051/dev-terminal/search?q=local_ai_chat%20repo%3AAmir2051%2Fdev-terminal" in payload["answer"]
+    assert "sha: abcdef012345" in payload["answer"]
+    assert calls == [("mcp__github__search_code", {
+        "query": "local_ai_chat repo:Amir2051/dev-terminal", "perPage": 30,
+        "fields": ["name", "path", "repository", "sha"],
+    })]
+
+
+def test_ai_chat_reports_empty_incomplete_code_search_without_overclaiming(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_code", "description": "Search GitHub code",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        return json.dumps({"incomplete_results": True, "items": [], "total_count": 0})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": 'Use GitHub MCP to search code for "unlikely_symbol_zz987" in repo:Amir2051/dev-terminal',
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Total matches reported: 0" in answer
+    assert "GitHub marked results incomplete: yes" in answer
+    assert "indexing and access permissions can affect search coverage" in answer
+
+
+def test_incomplete_github_search_falls_back_to_matching_local_workspace(monkeypatch, tmp_path):
+    import pathlib
+    projects = tmp_path / "projects"
+    repo = projects / "dev-terminal"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "app").mkdir()
+    (repo / "app" / "main.py").write_text("def local_ai_chat():\\n    return True\\n", encoding="utf-8")
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "PROJECTS_DIR", pathlib.Path(projects))
+    monkeypatch.setattr(main, "LOCAL_PROJECT_ALLOWLIST", {"dev-terminal"})
+    monkeypatch.setattr(main, "_local_ai_context", lambda project: "local workspace selected")
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_code", "description": "Search GitHub code",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        return json.dumps({"incomplete_results": True, "items": [], "total_count": 0})
+
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": 'Use GitHub MCP to search code for "local_ai_chat" in repo:Amir2051/dev-terminal',
+        "project": "dev-terminal",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "Local workspace fallback for 'dev-terminal'" in payload["answer"]
+    assert "app/main.py:1" in payload["answer"]
+    assert [item["tool"] for item in payload["tools_used"]] == ["mcp__github__search_code", "search_code"]
+
+
+def test_mcp_transient_transport_failure_retries_once(monkeypatch):
+    calls = []
+
+    async def fake_call(name, args):
+        calls.append((name, args))
+        if len(calls) == 1:
+            return "MCP tool timed out after 12 seconds."
+        return '{"items":[],"total_count":0}'
+
+    monkeypatch.setattr(main, "call_mcp_tool", fake_call)
+    output = main.asyncio.run(main._call_mcp_tool_with_retry("mcp__github__search_code", {"query": "sample"}))
+    assert output == '{"items":[],"total_count":0}'
+    assert calls == [
+        ("mcp__github__search_code", {"query": "sample"}),
+        ("mcp__github__search_code", {"query": "sample"}),
+    ]
+
+
+def test_ai_chat_routes_explicit_github_pull_request_search_without_relying_on_model(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_pull_requests", "description": "Search GitHub pull requests",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        calls.append((name, args))
+        return json.dumps({"incomplete_results": False, "items": [
+            {"number": 7, "title": "Improve GitHub routing", "state": "open", "draft": False,
+             "html_url": "https://github.com/Amir2051/dev-terminal/pull/7"}
+        ], "total_count": 1})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": "Use GitHub MCP to search pull requests for repo:Amir2051/dev-terminal",
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "#7" in payload["answer"] and "Improve GitHub routing" in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "mcp__github__search_pull_requests"
+    assert calls == [("mcp__github__search_pull_requests", {
+        "query": "repo:Amir2051/dev-terminal is:pr", "perPage": 30,
+        "fields": ["number", "title", "state", "draft", "html_url", "created_at", "updated_at"],
+    })]
+
+
+def test_ai_chat_routes_explicit_github_issue_search_without_relying_on_model(monkeypatch, tmp_path):
+    _prepare_ai_repo(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_discovery():
+        return ([{"type": "function", "function": {
+            "name": "mcp__github__search_issues", "description": "Search GitHub issues",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}
+        }}], [{"name": "github", "status": "connected", "tools": "1"}])
+
+    async def fake_mcp_call(name, args):
+        calls.append((name, args))
+        return json.dumps({"incomplete_results": False, "items": [], "total_count": 0})
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", fake_discovery)
+    monkeypatch.setattr(main, "call_mcp_tool", fake_mcp_call)
+    response = TestClient(main.app, base_url="http://localhost").post("/api/ai/chat", json={
+        "prompt": "Use GitHub MCP to search issues for repo:Amir2051/dev-terminal is:issue",
+        "project": "allowed",
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert "GitHub reported 0 results" in payload["answer"]
+    assert payload["tools_used"][0]["tool"] == "mcp__github__search_issues"
+    assert calls == [("mcp__github__search_issues", {
+        "query": "repo:Amir2051/dev-terminal is:issue", "perPage": 30,
+        "fields": ["number", "title", "state", "html_url"],
+    })]
 
 
 def test_ai_agent_executes_model_requested_safe_tool_then_summarizes(monkeypatch, tmp_path):
@@ -207,8 +583,9 @@ def test_selected_project_uses_only_local_agent_tool_schemas(monkeypatch, tmp_pa
 
     assert response.status_code == 200
     offered_names = [item["function"]["name"] for item in seen_tools]
-    local_names = [item["function"]["name"] for item in main._AI_AGENT_TOOL_SPECS]
-    assert offered_names == local_names
+    local_names = [item["function"]["name"] for item in main._AI_AGENT_TOOL_SPECS if item["function"]["name"] not in {"run_tests", "run_bash"}]
+    expected_names = local_names + ["firecrawl_search", "firecrawl_scrape"]
+    assert offered_names == expected_names
     assert not any(name.startswith("mcp__") for name in offered_names)
 
 
@@ -235,7 +612,12 @@ def test_run_tests_tool_uses_project_python_module_invocation(monkeypatch, tmp_p
     import asyncio
     output = asyncio.run(main._execute_agent_tool("run_tests", {}, "allowed"))
 
-    assert captured["args"] == [str(project_python), "-m", "pytest", "-q"]
+    assert captured["args"][0].endswith("bwrap")
+    assert "-c" in captured["args"]
+    sandbox_script = captured["args"][-1]
+    assert str(project_python) in sandbox_script
+    assert "-m pytest -q" in sandbox_script
+    assert "--unshare-net" in captured["args"]
     assert captured["cwd"] == repo
     assert captured["timeout"] == 45
     assert "Exit code: 0" in output
@@ -454,6 +836,7 @@ def test_ai_rejects_python_proposal_with_invalid_syntax(monkeypatch, tmp_path):
 def test_agent_search_is_single_safe_bounded_walk(monkeypatch, tmp_path):
     repo = _prepare_ai_repo(monkeypatch, tmp_path)
     (repo / "src" / "needle.py").write_text("target_value = 42\n", encoding="utf-8")
+    (repo / "src" / "large_source.py").write_text("x" * (70 * 1024) + "\ntarget_value = 84\n", encoding="utf-8")
     (repo / "src" / ".hidden.py").write_text("target_value = 99\n", encoding="utf-8")
     (repo / "src" / "credentials.json").write_text("target_value = 'secret'\n", encoding="utf-8")
     try:
@@ -462,6 +845,7 @@ def test_agent_search_is_single_safe_bounded_walk(monkeypatch, tmp_path):
         pass
     output = main._search_project_code("allowed", "target_value", max_files=250, max_matches=60)
     assert "src/needle.py:1: target_value = 42" in output
+    assert "src/large_source.py:2: target_value = 84" in output
     assert ".hidden.py" not in output
     assert "credentials.json" not in output
     assert "linked.py" not in output
@@ -477,7 +861,9 @@ def test_agent_find_files_and_git_diff_tools(monkeypatch, tmp_path):
     assert "Tool argument error" in rejected
     original_run = subprocess.run
     def fake_run(args, **kwargs):
-        assert args[:3] == ["git", "diff", "--no-ext-diff"]
+        assert args[0].endswith("bwrap")
+        assert "--unshare-net" in args
+        assert "-c" in args and "git diff --no-ext-diff" in args[-1]
         assert kwargs["timeout"] == 6
         class Result:
             returncode = 0
@@ -525,6 +911,26 @@ def test_mcp_discovery_exposes_only_explicitly_allowlisted_tools(monkeypatch, tm
     assert status == [{"name": "docs", "status": "connected", "tools": "1"}]
 
 
+def test_mcp_status_route_times_out_without_claiming_connection(monkeypatch):
+    import asyncio
+
+    async def slow_discovery():
+        await asyncio.sleep(5)
+        return [], []
+
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setattr(main, "discover_mcp_tools", slow_discovery)
+    monkeypatch.setattr(main, "load_configured_mcp_servers", lambda: [{"name": "github"}])
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.get("/api/ai/mcp/status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["configured"] == 1
+    assert payload["servers"] == [{
+        "name": "github", "status": "unavailable (status check timed out)", "tools": "0"
+    }]
+
+
 def test_mcp_status_route_is_local_mode_only(monkeypatch):
     monkeypatch.setattr(main, "APP_MODE", "local")
     monkeypatch.setattr(main, "ALLOWED_HOSTS", {"localhost"})
@@ -563,6 +969,38 @@ def test_mcp_call_only_invokes_allowlisted_server_tool(monkeypatch, tmp_path):
     rejected = asyncio.run(mcp_tools.call_tool("mcp__docs__delete_docs", {}))
     assert "rejected" in rejected.lower()
     assert len(calls) == 1
+
+
+def test_mcp_call_includes_embedded_text_resource_contents(monkeypatch, tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from app import mcp_tools
+
+    config = tmp_path / "mcp_servers.json"
+    config.write_text(json.dumps({"servers": [{
+        "name": "github", "url": "https://api.githubcopilot.com/mcp/readonly",
+        "read_only_tools": ["get_file_contents"]
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("RZ_MCP_CONFIG", str(config))
+    monkeypatch.setenv("RZ_MCP_ALLOW_REMOTE", "1")
+    source = "# README heading\\n\\nActual file contents must reach the agent."
+
+    async def fake_session(server, operation):
+        class FakeSession:
+            async def list_tools(self):
+                return SimpleNamespace(tools=[SimpleNamespace(name="get_file_contents")])
+            async def call_tool(self, name, args):
+                return SimpleNamespace(content=[
+                    SimpleNamespace(type="text", text="successfully downloaded text file"),
+                    SimpleNamespace(type="resource", resource=SimpleNamespace(text=source)),
+                ], isError=False, structuredContent=None)
+        return await operation(FakeSession())
+
+    monkeypatch.setattr(mcp_tools, "_with_session", fake_session)
+    output = asyncio.run(mcp_tools.call_tool(
+        "mcp__github__get_file_contents", {"owner": "owner", "repo": "repo", "path": "README.md"}))
+    assert "successfully downloaded text file" in output
+    assert source in output
 
 
 def test_github_repository_inventory_paginates_until_complete(monkeypatch, tmp_path):
@@ -606,6 +1044,40 @@ def test_github_repository_inventory_paginates_until_complete(monkeypatch, tmp_p
     assert inventory["pages_checked"] == 2
     assert len(inventory["repositories"]) == 12
     assert page_calls == [1, 2]
+
+
+def test_github_repository_inventory_never_marks_incomplete_search_complete(monkeypatch, tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from app import mcp_tools
+
+    config = tmp_path / "mcp_servers.json"
+    config.write_text(json.dumps({"servers": [{
+        "name": "github", "url": "https://api.githubcopilot.com/mcp/readonly",
+        "enabled": True, "headers_env": {"Authorization": "RZ_GITHUB_MCP_TOKEN"},
+        "read_only_tools": ["search_repositories"]
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("RZ_MCP_CONFIG", str(config))
+    monkeypatch.setenv("RZ_MCP_ALLOW_REMOTE", "1")
+    monkeypatch.setenv("RZ_GITHUB_OWNER", "owner")
+
+    async def fake_session(server, operation):
+        class FakeSession:
+            async def list_tools(self):
+                return SimpleNamespace(tools=[SimpleNamespace(name="search_repositories")])
+            async def call_tool(self, name, args):
+                payload = {"total_count": 1, "incomplete_results": True,
+                           "items": [{"full_name": "owner/repo", "private": False}]}
+                return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(payload))],
+                                       isError=False, structuredContent=None)
+        return await operation(FakeSession())
+
+    monkeypatch.setattr(mcp_tools, "_with_session", fake_session)
+    output = asyncio.run(mcp_tools.call_tool("mcp__github__list_all_repositories", {"query": "user:owner"}))
+    inventory = json.loads(output)
+    assert inventory["collected"] == 1
+    assert inventory["incomplete_results"] is True
+    assert inventory["complete"] is False
 
 
 def test_github_accessible_repository_inventory_uses_rest_affiliations_and_pagination(monkeypatch):
@@ -756,3 +1228,71 @@ def test_github_mcp_remote_requires_explicit_opt_in_and_https(monkeypatch, tmp_p
     servers = mcp_tools._load_servers()
     assert len(servers) == 1 and servers[0]["name"] == "github"
     assert servers[0]["headers_env"]["Authorization"] == "RZ_GITHUB_MCP_TOKEN"
+
+def test_openrouter_status_reports_missing_key_without_exposing_secrets(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setenv("RZ_AI_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openrouter/free")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.get("/api/ai/status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "openrouter"
+    assert payload["model"] == "openrouter/free"
+    assert payload["available"] is False
+    assert "OPENROUTER_API_KEY" in payload["message"]
+
+
+def test_openrouter_chat_uses_openai_compatible_endpoint_and_free_router(monkeypatch):
+    monkeypatch.setattr(main, "APP_MODE", "local")
+    monkeypatch.setenv("RZ_AI_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openrouter/free")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-only-not-a-real-key")
+
+    class OpenRouterClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            assert url == "https://openrouter.ai/api/v1/chat/completions"
+            assert kwargs["headers"]["Authorization"] == "Bearer test-only-not-a-real-key"
+            assert kwargs["json"]["model"] == "openrouter/free"
+            assert kwargs["json"]["stream"] is False
+            return FakeResponse({"choices": [{"message": {
+                "role": "assistant", "content": "OpenRouter free routing works."
+            }}]})
+
+    async def no_mcp_tools():
+        return ([], [])
+
+    monkeypatch.setattr(main, "discover_mcp_tools", no_mcp_tools)
+    monkeypatch.setattr(main.httpx, "AsyncClient", OpenRouterClient)
+    client = TestClient(main.app, base_url="http://localhost")
+    response = client.post("/api/ai/chat", json={"prompt": "Say whether the provider call succeeded."})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["provider"] == "openrouter"
+    assert payload["model"] == "openrouter/free"
+    assert payload["answer"] == "OpenRouter free routing works."
+
+
+def test_openrouter_message_conversion_links_tool_result_to_real_call_id():
+    messages = [
+        {"role": "user", "content": "Run a safe diagnostic."},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_run_bash_1", "type": "function",
+            "function": {"name": "run_bash", "arguments": json.dumps({"command": "pwd"})},
+        }]},
+        {"role": "tool", "tool_name": "run_bash", "content": "Exit code: 0\n/workspace"},
+    ]
+    converted = main._openrouter_messages(messages)
+    assert converted[-1]["role"] == "tool"
+    assert converted[-1]["tool_call_id"] == "call_run_bash_1"
+    assert converted[-1]["content"] == "Exit code: 0\n/workspace"

@@ -1,0 +1,8 @@
+{
+  "origin": "https://commander.example.com",
+  "issuer": "https://YOUR-TEAM.cloudflareaccess.com",
+  "audience": "YOUR-CLOUDFLARE-ACCESS-APPLICATION-AUD",
+  "owners": [
+    "LOWERCASE_SHA256_HEX_OF_NORMALIZED_OWNER_EMAIL"
+  ]
+}
