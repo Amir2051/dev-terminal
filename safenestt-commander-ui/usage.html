@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Commander | Usage &amp; Limits</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #0b1019; color: #e7edf7; font: 15px system-ui }
+main { max-width: 1000px; margin: auto; padding: clamp(18px, 5vw, 32px) }
+a { color: #72e2cc }
+h1 { font-size: 30px }
+p, dt { color: #a8b8ca }
+.grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 16px }
+.panel { background: #121d2c; border: 1px solid #28394e; border-radius: 12px; padding: 20px }
+dd { margin: 6px 0 18px }
+.grid dd { margin: 8px 0 0; font-size: 30px }
+button { background: #193741; color: #e7edf7; border: 1px solid #72e2cc; padding: 10px 16px; border-radius: 8px; font: inherit; cursor: pointer }
+button:disabled { opacity: .6; cursor: default }
+</style>
+<main>
+<a href="/">← Commander overview</a>
+<h1>Usage &amp; limits</h1>
+<p id="day">Loading Commander usage…</p>
+<dl class="grid">
+  <div class="panel"><dt>Tool calls</dt><dd id="calls">—</dd></div>
+  <div class="panel"><dt>Successful</dt><dd id="successful">—</dd></div>
+  <div class="panel"><dt>Failed</dt><dd id="failed">—</dd></div>
+  <div class="panel"><dt>Active tool calls</dt><dd id="inFlight">—</dd></div>
+</dl>
+<section class="panel">
+  <h2>Reset today's usage</h2>
+  <p>Resets the daily totals shown here and in ChatGPT. Active calls and audit history are preserved.</p>
+  <p id="lastResetAt">Last reset: —</p>
+  <button type="button" id="reset" disabled>Reset today's usage</button>
+  <p id="feedback" role="status"></p>
+</section>
+<h2>Configured policy</h2>
+<p>Dashboard policy values. Live gateway enforcement is unverified.</p>
+<dl class="panel" id="policy"></dl>
+</main>
+<script>
+const byId = (id) => document.getElementById(id);
+const reset = byId('reset');
+let busy = false;
+let version = 0;
+
+function show(data) {
+    byId('day').textContent = data.day + ' · UTC';
+    for (const name of ['calls', 'successful', 'failed', 'inFlight']) byId(name).textContent = data[name];
+    byId('lastResetAt').textContent = 'Last reset: ' + (data.lastResetAt ? new Date(data.lastResetAt).toLocaleString() : 'None today');
+}
+
+async function load() {
+    if (busy) return;
+    const current = ++version;
+    try {
+        const response = await fetch('/api/usage/live');
+        const data = await response.json();
+        if (current !== version) return;
+        if (!response.ok) throw Error(data.error);
+        show(data);
+        reset.disabled = false;
+    } catch (error) {
+        if (current !== version) return;
+        byId('day').textContent = error.message || 'Commander usage unavailable';
+        reset.disabled = true;
+    }
+}
+
+reset.addEventListener('click', async () => {
+    if (!window.confirm("Reset today's Commander usage?")) return;
+    busy = true;
+    version++;
+    reset.disabled = true;
+    try {
+        const response = await fetch('/api/usage/reset', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        const data = await response.json();
+        if (!response.ok) throw Error(data.error);
+        show(data);
+        byId('feedback').textContent = 'Usage reset.';
+    } catch (error) {
+        byId('feedback').textContent = error.message || 'Could not reset usage';
+    } finally {
+        busy = false;
+        load();
+    }
+});
+
+fetch('/api/usage').then((response) => response.json()).then(({ policy }) => {
+    for (const [label, value] of [
+        ['Daily tool-call limit', policy.dailyToolCalls],
+        ['Concurrent session limit', policy.concurrentSessions],
+        ['Default timeout', policy.defaultTimeoutSeconds + ' s'],
+        ['Paid AI requests', policy.paidAI ? 'Allowed' : 'Disabled by policy'],
+    ]) {
+        const name = document.createElement('dt');
+        const description = document.createElement('dd');
+        name.textContent = label;
+        description.textContent = value;
+        byId('policy').append(name, description);
+    }
+}).catch(() => { byId('policy').textContent = 'Policy unavailable'; });
+
+load();
+setInterval(load, 2000);
+</script>
+</html>

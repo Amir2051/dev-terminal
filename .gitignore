@@ -13,3 +13,15 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+.rz-hermes-engine.env
+
+# SafeNestT Commander runtime configuration and private audit state
+safenestt-commander-ui/ovhcloudApi.env
+safenestt-commander-ui/usage-audit.jsonl
+safenestt-commander-ui/usage-policy.json
+safenestt-commander-ui/usage-controls/access-config.json
+safenestt-commander-ui/usage-controls/tunnel-profile.candidate.json
+safenestt-commander-ui/usage-controls/safenestt-commander.yaml
+safenestt-commander-ui/usage-controls/rollback/
+safenestt-commander-ui/**/*.bak
+safenestt-commander-ui/**/*.candidate.*
